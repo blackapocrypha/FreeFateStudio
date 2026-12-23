@@ -20,7 +20,9 @@ from pydantic import BaseModel, Field
 
 from . import agent as agent_mod
 from . import cleanup as cleanup_mod
+from . import errors as errors_mod
 from . import profile as profile_mod
+from .diagnostics import write_log
 from .config import (
     APP_VERSION,
     api_key_ready,
@@ -108,7 +110,11 @@ def get_settings() -> Dict[str, Any]:
 def put_settings(body: SettingsRequest) -> Dict[str, Any]:
     if body.model is not None and not body.model.strip():
         raise HTTPException(status_code=400, detail="模型名称不能为空")
-    snapshot = save_settings(body.model, body.api_key, body.thinking)
+    try:
+        snapshot = save_settings(body.model, body.api_key, body.thinking)
+    except ValueError as exc:
+        write_log("设置校验失败", f"model={body.model!r} reason={exc}")
+        raise HTTPException(status_code=400, detail=str(exc))
     snapshot["ok"] = True
     return snapshot
 
@@ -214,17 +220,15 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                 for event in agent_mod.stream_chat(cid, text):
                     loop.call_soon_threadsafe(queue.put_nowait, event)
             except Exception as exc:  # 兜底，避免线程静默死掉
-                loop.call_soon_threadsafe(
-                    queue.put_nowait,
-                    {"type": "error", "message": f"{type(exc).__name__}: {exc}"},
-                )
+                fe = errors_mod.report_exception("对话线程异常", exc)
+                loop.call_soon_threadsafe(queue.put_nowait, fe.event())
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, {"type": "__end__"})
 
         threading.Thread(target=worker, daemon=True).start()
 
         parts: List[str] = []
-        error: Optional[str] = None
+        error: Optional[Dict[str, Any]] = None
         while True:
             event = await queue.get()
             if event.get("type") == "__end__":
@@ -234,12 +238,20 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             elif event["type"] == "reset":
                 parts.clear()
             elif event["type"] == "error":
-                error = event["message"]
+                error = event
             yield _sse(event)
 
         content = "".join(parts).strip()
         if not content and error:
-            content = f"（请求失败：{error}）"
+            # 落库的是翻译后的提示，重新打开会话不会看到异常类名与堆栈
+            fe = errors_mod.FriendlyError(
+                code=str(error.get("code") or "UNKNOWN"),
+                title=str(error.get("title") or "请求失败"),
+                message=str(error.get("message") or "系统检测到无法识别的错误，请稍后重试。"),
+                action=str(error.get("action") or ""),
+                log=str(error.get("log") or ""),
+            )
+            content = fe.as_markdown()
         if content:
             saved = store.add_message(cid, "assistant", content)
             yield _sse({"type": "saved", "message_id": saved["id"]})

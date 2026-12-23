@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from PySide6.QtCore import QThread, Signal
 
+from ..diagnostics import log_exception, log_path, write_log
+
 
 class ApiClient:
     def __init__(self, base_url: str) -> None:
@@ -85,6 +87,14 @@ class ApiClient:
         try:
             r = httpx.put(self._url("/api/settings"), json=payload,
                           timeout=self._timeout)
+            if r.status_code == 400:
+                # 参数校验失败（如 Key 含中文）：把后端的说明带回界面，
+                # 不能当成「本地服务未响应」
+                try:
+                    detail = r.json().get("detail") or "参数无效"
+                except ValueError:
+                    detail = "参数无效"
+                return {"ok": False, "error": str(detail)}
             r.raise_for_status()
             return r.json()
         except httpx.HTTPError:
@@ -143,7 +153,7 @@ class ChatWorker(QThread):
     reset = Signal()
     meta = Signal(dict)
     context = Signal(dict)
-    error = Signal(str)
+    error = Signal(object)
     saved = Signal()
     done = Signal()
 
@@ -164,7 +174,15 @@ class ChatWorker(QThread):
             with httpx.Client(timeout=timeout) as client:
                 with client.stream("POST", f"{self.base_url}/api/chat", json=payload) as resp:
                     if resp.status_code != 200:
-                        self.error.emit(f"服务返回 HTTP {resp.status_code}")
+                        write_log("界面请求失败", f"HTTP {resp.status_code}")
+                        self.error.emit({
+                            "type": "error",
+                            "code": f"LOCAL-{resp.status_code}",
+                            "title": "本地服务返回异常",
+                            "message": f"界面向本机后台服务发送消息时被拒绝（状态码 {resp.status_code}），本轮没有发出。",
+                            "action": "请关闭程序后重新启动；若仍失败，请查看日志文件。",
+                            "log": str(log_path()),
+                        })
                         return
                     for line in resp.iter_lines():
                         if self._stop:
@@ -189,11 +207,19 @@ class ChatWorker(QThread):
                         elif kind == "saved":
                             self.saved.emit()
                         elif kind == "error":
-                            self.error.emit(event.get("message", "未知错误"))
+                            self.error.emit(event)
                         elif kind == "done":
                             break
         except httpx.HTTPError as exc:
             if not self._stop:
-                self.error.emit(f"连接本地服务失败：{exc}")
+                log_exception("界面连接本地服务失败", exc)
+                self.error.emit({
+                    "type": "error",
+                    "code": "LOCAL-DOWN",
+                    "title": "无法连接本地服务",
+                    "message": "界面连不上本机后台服务，可能服务已退出或端口被占用，本轮消息没有发出。",
+                    "action": "请关闭程序后重新启动；若仍失败，请查看日志文件。",
+                    "log": str(log_path()),
+                })
         finally:
             self.done.emit()

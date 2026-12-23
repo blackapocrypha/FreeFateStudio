@@ -63,18 +63,11 @@ FATE_THINKING=0
 
 左下角的齿轮 → 「模型配置」→ 填模型名称与 API Key → 保存。
 
-保存不是改内存变量，而是**直接改写 `.env`**：`PUT /api/settings` 会把
-`FATE_MODEL` / `DEEPSEEK_API_KEY` 写回文件（保留其它键与注释），同时更新进程环境变量并递增
-配置版本号，`get_graph()` 检测到版本变化后重建模型与图（checkpointer 连接复用，
-历史上下文不丢），所以**下一句话就生效，不用重启**。
-
 写入位置按优先级选取：
 
 1. `%LOCALAPPDATA%\FreeFateStudio\.env`（若已存在，视为用户覆盖值，优先级最高）
 2. exe / 项目根目录的 `.env`（可写时直接改它，用户看得见）
 3. 安装目录不可写（例如装在 `Program Files`）时自动回落到 1
-
-面板里 API Key 留空表示"不修改已保存的 Key"，输入框只显示掩码（`sk-abc…1a2b`），不回显明文。
 
 ## 个人信息（「我」的长期记忆）
 
@@ -95,10 +88,6 @@ FATE_THINKING=0
 | 留空 / 全是空格 | 不启用，`birth_city` 不传给排盘工具 |
 | 地名能匹配经度表（含"山东临沂""临沂市"这类模糊匹配） | 启用，按经度 + 均时差校正，时柱可能因此变化 |
 | 地名查不到（如"瓦坎达"） | 原样保留输入，但**不启用**真太阳时，面板提示"未收录" |
-
-校验在服务端（`app/profile.py`）完成：日期必须是真实存在的公历日期、不早于 1900 年、不晚于今天；
-时刻 0-23:59；性别必须是男或女（大运顺逆完全依赖性别）。`1990/5/2` + `14:5` 这类写法会被规范化成
-`1990-05-02` + `14:05` 后回填。
 
 ## 上下文压缩（Compaction）
 
@@ -198,6 +187,8 @@ app/
   profile.py          个人信息校验、地名解析、提示词档案段
   compaction.py       上下文压缩（计量、切点、摘要、map-reduce 合并）
   agent.py            LangGraph Agent + SQLite checkpointer
+  errors.py           异常翻译层（底层异常 → 友好中文提示 + 错误编号）
+  diagnostics.py      错误日志（error.log 写入、轮转、全局异常钩子）
   api.py              FastAPI：会话 CRUD + 个人信息 + 上下文占用 + SSE 流式对话
   server.py           进程内 uvicorn 生命周期
   tools/              命理工具层（含 memory.py：读取本人档案）
@@ -210,6 +201,7 @@ tests/
   smoke_api.py        后端全链路自检（SSE、落库、多轮记忆、删除）
   smoke_profile.py    个人信息自检（校验规则、真太阳时开关、提示词注入、工具输出）
   smoke_settings.py   设置读写自检（.env 改写、热重建、错误分支）
+  smoke_errors.py     异常翻译与日志自检（分类、Key 状态、对话报错、日志轮转）
   smoke_compaction.py     压缩算法自检（估算、阈值、切点、map-reduce、跳过分支）
   smoke_compaction_graph.py 压缩与 checkpoint 的集成自检
   smoke_compaction_sse.py   压缩事件端到端自检（HTTP + SSE，假模型不联网）
@@ -222,6 +214,7 @@ tests/
   ui_conv_menu.py     会话行尾「⋯」与删除入口自检并截图
   ui_context_ring.py  进度环各档位渲染与位置自检并截图
   ui_composer_card.py 输入卡片自检（按钮在框内、空输入不可点、多行长高、Enter 提交）
+  ui_error_card.py    系统提示卡片自检（对话式报错、不含异常类名）并截图
 ```
 
 ## 说明

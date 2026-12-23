@@ -5,8 +5,11 @@
   安装目录（只读）   exe 所在目录 / 源码根目录 —— 放 .env、图标等静态资源
   数据目录（可写）   %LOCALAPPDATA%\\FreeFateStudio —— 放 SQLite 与会话存档
 
-配置优先级（低 → 高）：进程环境变量 < .env
-保存设置时优先改写安装目录的 .env（用户可见），不可写则回落到数据目录。
+配置优先级：进程环境变量 > .env（已存在的环境变量不会被 .env 覆盖）。
+.env 读取顺序：数据目录的 .env（用户覆盖值）优先，其次安装目录的 .env。
+保存设置写回「当前生效」的那一份：数据目录 .env 存在就写它，
+否则写安装目录 .env（可写时），安装目录不可写则回落到数据目录。
+注：数据目录是用户级的，同一台机器上解压版 / 安装版 / 源码运行共用同一份 .env。
 
 程序在 1.1.0 由 FateStudio 更名为 FreeFateStudio，数据目录随之改名；
 首次启动会把旧目录里的库文件整体搬过来，用户的个人信息与历史会话不受影响。
@@ -23,7 +26,7 @@ from typing import Any, Dict, Optional
 APP_NAME = "FreeFateStudio"
 APP_TITLE = "FreeFateStudio"
 APP_SUBTITLE = "命理工作台"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.2"
 
 # 更名前的数据目录，仅用于首次启动时搬迁
 LEGACY_APP_NAMES = ("FateStudio",)
@@ -104,6 +107,25 @@ def icon_path() -> Optional[Path]:
 # ------------------------------------------------------------
 # .env 读写
 # ------------------------------------------------------------
+# 仓库 / 发布包里的 .env 是模板，值写的是占位符。这类值必须当成"未配置"，
+# 否则界面会显示已配置，实际请求却直接 401。
+_PLACEHOLDER_KEYS = {
+    "xxx", "xxxx", "todo", "changeme", "your-key", "your_key",
+    "your-api-key", "your_api_key", "sk-xxx", "sk-xxxx",
+}
+
+
+def _is_placeholder(value: str) -> bool:
+    low = value.strip().lower()
+    if not low:
+        return True
+    if low in _PLACEHOLDER_KEYS:
+        return True
+    # 去掉 sk- 前缀后纯由 x / - / * / . 组成的（xxx、sk-xxxx、sk-xxxxxxxx 等）
+    core = low[3:] if low.startswith("sk-") else low
+    return set(core) <= {"x", "-", "*", "."} if core else True
+
+
 def _load_env_files() -> None:
     """从 .env 读取配置（不覆盖已存在的环境变量）。
 
@@ -189,26 +211,30 @@ def thinking_enabled() -> bool:
 
 # 仓库里的 .env 是模板，值写的是占位符。这类值必须当成"未配置"，
 # 否则界面会显示已配置，实际请求却直接 401。
-_PLACEHOLDER_KEYS = {
-    "xxx", "xxxx", "todo", "changeme", "your-key", "your_key",
-    "your-api-key", "your_api_key", "sk-xxx", "sk-xxxx",
-}
+def api_key_problem() -> Optional[str]:
+    """Key 不可用的原因；可用时返回 None。
 
-
-def _is_placeholder(value: str) -> bool:
-    low = value.strip().lower()
-    if not low:
-        return True
-    if low in _PLACEHOLDER_KEYS:
-        return True
-    # 去掉 sk- 前缀后纯由 x / - / * / . 组成的（xxx、sk-xxxx、sk-xxxxxxxx 等）
-    core = low[3:] if low.startswith("sk-") else low
-    return set(core) <= {"x", "-", "*", "."} if core else True
+    区分"没填""还是占位符""填了乱码"三种情况，界面才能给出对应的提示，
+    而不是一律说「未配置」让用户对着一个填满的输入框发愣。
+    """
+    raw = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    if not raw:
+        return "还没有配置 API Key"
+    if _is_placeholder(raw):
+        return "API Key 仍是占位符（xxx），还没有填真实密钥"
+    try:
+        _check_api_key(raw)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def api_key() -> str:
-    k = os.getenv("DEEPSEEK_API_KEY", "").strip()
-    return "" if _is_placeholder(k) else k
+    if api_key_problem() is not None:
+        # .env 被手工改成非法值（例如粘进了中文）时按未配置处理，
+        # 界面会提示去设置里重填，而不是发请求后报编码错误
+        return ""
+    return os.getenv("DEEPSEEK_API_KEY", "").strip()
 
 
 def api_key_ready() -> bool:
@@ -239,6 +265,21 @@ def settings_snapshot() -> Dict[str, Any]:
     }
 
 
+def _check_api_key(value: str) -> str:
+    """校验并规范化用户填写的 Key。
+
+    之前不做校验，把中文句子粘进 Key 输入框也会原样写进 .env，
+    之后请求才在 HTTP 头编码阶段炸出 'ascii' codec can't encode...，
+    报错位置指向 Authorization 头（"Bearer " 之后），很难联想到是 Key 填错。
+    """
+    v = value.strip()
+    if any(ord(c) < 32 or ord(c) >= 127 for c in v) or any(c.isspace() for c in v):
+        raise ValueError("API Key 只能包含英文字母、数字和符号，不能有中文、空格或换行")
+    if len(v) < 8:
+        raise ValueError("API Key 太短，请检查是否粘贴完整")
+    return v
+
+
 def save_settings(
     model: Optional[str] = None,
     api_key_value: Optional[str] = None,
@@ -251,7 +292,7 @@ def save_settings(
     if model is not None and model.strip():
         updates["FATE_MODEL"] = model.strip()
     if api_key_value is not None and api_key_value.strip():
-        updates["DEEPSEEK_API_KEY"] = api_key_value.strip()
+        updates["DEEPSEEK_API_KEY"] = _check_api_key(api_key_value)
     if thinking is not None:
         updates["FATE_THINKING"] = "1" if thinking else "0"
 

@@ -51,6 +51,7 @@ hiddenimports += [
     "app.compaction",
     "app.cleanup",
     "app.diagnostics",
+    "app.errors",
     "app.tools",
     "app.tools.bazi",
     "app.tools.bazi_engine",

@@ -19,14 +19,16 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
-from . import compaction
+from . import compaction, errors
 from .config import (
     CKPT_PATH,
     api_key,
+    api_key_problem,
     config_revision,
     model_name,
     thinking_enabled,
 )
+from .diagnostics import log_exception, log_path, write_log
 from .profile import prompt_block as profile_prompt
 from .tools import ALL_TOOLS
 
@@ -179,10 +181,18 @@ def _overhead_tokens() -> int:
 
 
 def context_snapshot(conversation_id: str) -> Dict[str, Any]:
-    """给界面用的上下文占用快照（切换会话时调用）。"""
-    graph = get_graph()
-    messages = _history(graph, _thread_config(conversation_id))
-    return compaction.context_state(messages, _overhead_tokens(), model_name())
+    """给界面用的上下文占用快照（切换会话时调用）。
+
+    未配置 Key 时图可能建不起来，这里退化成只算系统提示的占用，
+    避免整个 /context 接口 500 让界面以为服务挂了。
+    """
+    try:
+        graph = get_graph()
+        messages = _history(graph, _thread_config(conversation_id))
+        return compaction.context_state(messages, _overhead_tokens(), model_name())
+    except Exception as exc:
+        log_exception("读取上下文失败", exc)
+        return compaction.context_state([], _overhead_tokens(), model_name())
 
 
 def _llm_node_factory(model_with_tools):
@@ -204,6 +214,7 @@ def _tool_node_factory(tools_by_name: Dict[str, BaseTool]):
             try:
                 result = tools_by_name[name].invoke(args)
             except Exception as exc:
+                log_exception(f"工具异常 {name}", exc)
                 result = f"工具 {name} 调用失败：{exc}"
             tool_messages.append(
                 ToolMessage(content=str(result), tool_call_id=tc["id"], name=name)
@@ -307,8 +318,8 @@ def _compact_if_needed(graph, config: Dict[str, Any]) -> Iterator[Dict[str, Any]
         )}
     except Exception as exc:
         # 压缩失败不该挡着用户说话：保持原状态继续，让模型自己扛上下文
-        yield {"type": "compacted", "skipped": True,
-               "error": f"{type(exc).__name__}: {exc}"}
+        fe = errors.report_exception("上下文压缩异常", exc)
+        yield {"type": "compacted", "skipped": True, "error": fe.message}
 
 
 def stream_chat(conversation_id: str, text: str) -> Iterator[Dict[str, Any]]:
@@ -323,11 +334,20 @@ def stream_chat(conversation_id: str, text: str) -> Iterator[Dict[str, Any]]:
       reset      {}                       需要清空已渲染内容（模型进入工具轮）
       error      {"message": "..."}
     """
-    if not api_key():
-        yield {
-            "type": "error",
-            "message": "未配置 API Key：点击左下角齿轮 → 模型配置，填入 DeepSeek Key 后保存即可",
-        }
+    problem = api_key_problem()
+    if problem:
+        import os
+
+        code = "KEY-BAD" if os.getenv("DEEPSEEK_API_KEY", "").strip() else "KEY-MISSING"
+        fe = errors.FriendlyError(
+            code=code,
+            title="API Key 不可用",
+            message=f"系统检测到配置有问题：{problem}。",
+            action="请点击左下角齿轮 → 模型配置，重新填写有效的 DeepSeek API Key 后保存。",
+            log=str(log_path()),
+        )
+        write_log(f"配置异常 [{fe.code}] {problem}", f"model={model_name()}")
+        yield fe.event()
         return
 
     graph = get_graph()
@@ -373,8 +393,9 @@ def stream_chat(conversation_id: str, text: str) -> Iterator[Dict[str, Any]]:
                         # 丢弃重来，避免界面上出现两段拼接的回答
                         if getattr(m, "tool_calls", None):
                             yield {"type": "reset"}
-    except Exception as exc:  # 网络、鉴权、超时统一回给界面
-        yield {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
+    except Exception as exc:  # 网络、鉴权、超时统一翻译成用户看得懂的话
+        fe = errors.report_exception("对话异常", exc)
+        yield fe.event()
 
     # 收尾再报一次占用，用户在环上立刻看到这一轮涨了多少
     final = compaction.context_state(
@@ -395,5 +416,5 @@ def clear_thread(conversation_id: str) -> None:
                 pass
         conn.commit()
         conn.close()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        log_exception("删除会话上下文失败", exc)

@@ -10,7 +10,15 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPainterPathStroker,
+    QPixmap,
+    QPolygonF,
+)
 
 
 def _clamp01(value: float) -> float:
@@ -70,4 +78,78 @@ def gear_icon(size: int = 18, color: str = "#8C8C86", active: str = "#17171A") -
     icon.addPixmap(gear_pixmap(size, color), QIcon.Disabled)
     icon.addPixmap(gear_pixmap(size, active), QIcon.Active)
     icon.addPixmap(gear_pixmap(size, active), QIcon.Selected)
+    return icon
+
+
+# ------------------------------------------------------------
+# 消息复制键：两个错位的圆角方框（后面的框被前面的框挡住一角）
+# ------------------------------------------------------------
+def _stroke_path(path: QPainterPath, width: float) -> QPainterPath:
+    stroker = QPainterPathStroker()
+    stroker.setWidth(width)
+    stroker.setCapStyle(Qt.RoundCap)
+    stroker.setJoinStyle(Qt.RoundJoin)
+    return stroker.createStroke(path)
+
+
+def _new_canvas(size: int):
+    """按 16 单位网格设计，3 倍过采样再按逻辑尺寸返回，高分屏不发虚。"""
+    scale = 3
+    px = QPixmap(size * scale, size * scale)
+    px.setDevicePixelRatio(scale)
+    px.fill(Qt.transparent)
+    painter = QPainter(px)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(Qt.NoPen)
+    k = size / 16.0
+    painter.scale(k, k)
+    return px, painter
+
+
+def copy_pixmap(size: int = 15, color: str = "#4E6268") -> QPixmap:
+    px, painter = _new_canvas(size)
+    stroke = 1.7
+    back = QPainterPath()
+    back.addRoundedRect(QRectF(2.0, 2.0, 7.6, 7.6), 2.0, 2.0)
+    front = QPainterPath()
+    front.addRoundedRect(QRectF(6.2, 6.2, 7.8, 7.8), 2.0, 2.0)
+
+    back_line = _stroke_path(back, stroke)
+    front_line = _stroke_path(front, stroke)
+    # 前面的框连同其外侧留白一起把后框切掉，形成「错位叠放」的缺口
+    cutter = QPainterPath()
+    cutter.addRoundedRect(QRectF(6.2 - 0.9, 6.2 - 0.9, 7.8 + 1.8, 7.8 + 1.8), 2.7, 2.7)
+
+    painter.setBrush(QColor(color))
+    painter.drawPath(back_line.subtracted(cutter))
+    painter.drawPath(front_line)
+    painter.end()
+    return px
+
+
+def check_pixmap(size: int = 15, color: str = "#2E7D4F") -> QPixmap:
+    px, painter = _new_canvas(size)
+    line = QPainterPath()
+    line.moveTo(3.2, 8.4)
+    line.lineTo(6.6, 11.8)
+    line.lineTo(12.8, 4.8)
+    painter.setBrush(QColor(color))
+    painter.drawPath(_stroke_path(line, 1.9))
+    painter.end()
+    return px
+
+
+def copy_icon(size: int = 15, color: str = "#4E6268", active: str = "#17171A") -> QIcon:
+    icon = QIcon()
+    icon.addPixmap(copy_pixmap(size, color), QIcon.Normal)
+    icon.addPixmap(copy_pixmap(size, color), QIcon.Disabled)
+    icon.addPixmap(copy_pixmap(size, active), QIcon.Active)
+    icon.addPixmap(copy_pixmap(size, active), QIcon.Selected)
+    return icon
+
+
+def check_icon(size: int = 15, color: str = "#2E7D4F") -> QIcon:
+    icon = QIcon()
+    for mode in (QIcon.Normal, QIcon.Active, QIcon.Selected):
+        icon.addPixmap(check_pixmap(size, color), mode)
     return icon

@@ -425,6 +425,9 @@ class SettingsPopup(QFrame):
         if not snapshot:
             self._message("保存失败：本地服务未响应", error=True)
             return
+        if snapshot.get("ok") is False:
+            self._message(str(snapshot.get("error") or "保存失败"), error=True)
+            return
         self._snapshot = snapshot
         self.key_edit.clear()
         self._refresh_key_placeholder()

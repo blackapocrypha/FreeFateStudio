@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut, QTextOption
+from PySide6.QtGui import QCursor, QGuiApplication, QKeySequence, QShortcut, QTextOption
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -29,7 +29,7 @@ from . import md
 from .client import ApiClient, ChatWorker
 from .context_ring import ContextRing
 from .conv_list import ConvList
-from .icons import gear_icon
+from .icons import check_icon, copy_icon, gear_icon
 from .settings_popup import SettingsPopup
 from .theme import MUTED
 
@@ -52,11 +52,15 @@ class ChatText(QTextBrowser):
         self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.document().contentsChanged.connect(self._sync_height)
         self._syncing = False
+        self.raw = ""
 
     def set_markdown(self, text: str) -> None:
+        self.raw = text
         self.setHtml(md.to_html(text))
 
     def set_html_doc(self, html: str) -> None:
+        # 占位文案（思考中… / 资料整理中…）不是正式回答，复制键不应拿到上一段过渡语
+        self.raw = ""
         self.setHtml(html)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -97,6 +101,170 @@ class ToolChip(QLabel):
             "border:1px solid #E8E8E4; border-radius:9px; padding:2px 8px;"
         )
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+
+class SystemErrorCard(QFrame):
+    """对话流里的系统提示卡片。
+
+    只展示「出了什么事 + 该怎么办 + 错误编号」，异常类名、HTTP 头、
+    堆栈全部只进日志；用户要报障时给编号即可定位。
+    """
+
+    def __init__(self, payload: Dict[str, Any], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sysErrorCard")
+        self.setMaximumWidth(660)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(15, 12, 15, 11)
+        lay.setSpacing(6)
+
+        title = str(payload.get("title") or "请求失败").strip()
+        head = QLabel(f"⚠ 系统提示 · {title}")
+        head.setObjectName("sysErrorTitle")
+        lay.addWidget(head)
+
+        msg = QLabel(
+            str(payload.get("message") or "系统检测到无法识别的错误，本轮对话未能完成，请稍后重试。")
+        )
+        msg.setObjectName("sysErrorBody")
+        msg.setWordWrap(True)
+        msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(msg)
+
+        action = str(payload.get("action") or "").strip()
+        if action:
+            act = QLabel(action)
+            act.setObjectName("sysErrorAction")
+            act.setWordWrap(True)
+            lay.addWidget(act)
+
+        code = str(payload.get("code") or "").strip()
+        log = str(payload.get("log") or "").strip()
+        bits = []
+        if code:
+            bits.append(f"错误编号 {code}")
+        if log:
+            bits.append(f"详细日志：{log}")
+        if bits:
+            foot = QLabel(" · ".join(bits))
+            foot.setObjectName("sysErrorFoot")
+            foot.setWordWrap(True)
+            lay.addWidget(foot)
+
+
+class CopyButton(QPushButton):
+    """消息复制键：点一下把这条消息的原文放进剪贴板，图标短暂变成对勾。"""
+
+    def __init__(self, provider, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._provider = provider
+        self.setObjectName("copyBtn")
+        self.setFixedSize(24, 24)
+        self.setIconSize(QSize(16, 16))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("复制")
+        self.setIcon(copy_icon(16))
+        self._reset_timer = QTimer(self)
+        self._reset_timer.setSingleShot(True)
+        self._reset_timer.setInterval(1400)
+        self._reset_timer.timeout.connect(self._reset_icon)
+        self.clicked.connect(self._copy)
+
+    def _copy(self) -> None:
+        try:
+            text = self._provider() or ""
+        except Exception:
+            text = ""
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(str(text))
+        self.setIcon(check_icon(16))
+        self.setToolTip("已复制")
+        self._reset_timer.start()
+
+    def _reset_icon(self) -> None:
+        self.setIcon(copy_icon(16))
+        self.setToolTip("复制")
+
+
+class _ActionSlot(QWidget):
+    """固定尺寸的占位槽：按钮显隐不改变布局，气泡不会因鼠标悬停而跳动。"""
+
+    def __init__(self, button: QPushButton, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(button.width(), button.height())
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(button)
+        button.setVisible(False)
+
+
+class MessageRow(QWidget):
+    """一条消息的外壳：鼠标移到这条消息上才显示复制键，移开就收起。
+
+    Qt 没有 CSS 的 :hover-within，父控件在鼠标移到子控件上时会收到 Leave，
+    所以对内容及其所有子控件都装事件过滤器，离开后用 30ms 定时器复核光标
+    是否还在「内容或按钮槽」里——从正文移到按钮上时按钮不会闪掉。
+    """
+
+    _LEAVE_DELAY = 30
+
+    def __init__(self, content: QWidget, button: CopyButton, align: str) -> None:
+        super().__init__()
+        self.content = content
+        self.button = button
+        self._slot = _ActionSlot(button, self)
+        self._hovering = False
+
+        if align == "right":
+            row = QHBoxLayout(self)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(4)
+            row.addStretch(1)
+            row.addWidget(self._slot, 0, Qt.AlignBottom)
+            row.addWidget(content, 0, Qt.AlignBottom)
+        else:
+            col = QVBoxLayout(self)
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(1)
+            col.addWidget(content)
+            foot = QHBoxLayout()
+            foot.setContentsMargins(0, 0, 0, 0)
+            foot.setSpacing(0)
+            foot.addWidget(self._slot)
+            foot.addStretch(1)
+            col.addLayout(foot)
+
+        self._leave_timer = QTimer(self)
+        self._leave_timer.setSingleShot(True)
+        self._leave_timer.setInterval(self._LEAVE_DELAY)
+        self._leave_timer.timeout.connect(self._recheck)
+        for w in (content, button, *content.findChildren(QWidget)):
+            w.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype == QEvent.Enter:
+            self._set_hovering(True)
+        elif etype == QEvent.Leave:
+            self._leave_timer.start()
+        return super().eventFilter(obj, event)
+
+    def _recheck(self, global_pos=None) -> None:
+        if global_pos is None:
+            global_pos = QCursor.pos()
+        local = self.mapFromGlobal(global_pos)
+        inside = self.content.geometry().contains(local) or self._slot.geometry().contains(local)
+        self._set_hovering(inside)
+
+    def _set_hovering(self, on: bool) -> None:
+        if self._hovering == on:
+            return
+        self._hovering = on
+        self.button.setVisible(on)
 
 
 class Composer(QFrame):
@@ -208,6 +376,7 @@ class MessageArea(QWidget):
         self.vbox.setSpacing(18)
         self.vbox.addStretch(1)
         self._stream_widget: Optional[ChatText] = None
+        self._stream_row: Optional[MessageRow] = None
 
     # -- 基础操作 --
     def _insert(self, widget: QWidget, alignment=None) -> None:
@@ -234,6 +403,7 @@ class MessageArea(QWidget):
                 w.setParent(None)
                 w.deleteLater()
         self._stream_widget = None
+        self._stream_row = None
 
     def show_empty_state(self, configured: bool = False) -> None:
         self.clear()
@@ -244,13 +414,16 @@ class MessageArea(QWidget):
 
     # -- 消息 --
     def add_user(self, text: str) -> None:
-        self._insert(UserBubble(text), "right")
+        bubble = UserBubble(text)
+        row = MessageRow(bubble, CopyButton(lambda t=text: t), "right")
+        self._insert(row)
 
     def add_assistant(self, text: str) -> None:
         """回放历史消息用：一次性渲染完整回答。"""
         widget = ChatText()
         widget.set_markdown(text)
-        self._insert(widget)
+        row = MessageRow(widget, CopyButton(lambda w=widget: w.raw), "left")
+        self._insert(row)
 
     def add_tool(self, label: str) -> None:
         chip = ToolChip(f"调用 {label}")
@@ -260,24 +433,35 @@ class MessageArea(QWidget):
         """系统动作提示（如上下文压缩），与工具调用区分开。"""
         self._insert(ToolChip(text))
 
+    def add_system_error(self, payload: Any) -> None:
+        """以对话消息的形式展示错误（卡片），不暴露异常类名与堆栈。"""
+        if not isinstance(payload, dict):
+            payload = {"title": "请求失败", "message": str(payload)}
+        card = SystemErrorCard(payload)
+        self._insert(card)
+
     def add_error(self, text: str) -> None:
-        lab = QLabel(f"⚠ {text}")
-        lab.setWordWrap(True)
-        lab.setStyleSheet("color:#B03A2E; font-size:12px; background:transparent;")
-        self._insert(lab)
+        """兼容旧调用：纯文本错误也走同一张卡片。"""
+        self.add_system_error({"title": "请求失败", "message": str(text)})
 
     def start_assistant(self) -> ChatText:
         widget = ChatText()
         widget.set_html_doc(
             f"<html><body style='color:{MUTED}; font-size:13px;'>思考中…</body></html>"
         )
-        self._insert(widget)
+        row = MessageRow(widget, CopyButton(lambda w=widget: w.raw), "left")
+        self._insert(row)
         self._stream_widget = widget
+        self._stream_row = row
         return widget
 
     def drop_empty_stream(self) -> None:
-        if self._stream_widget is not None:
-            self._stream_widget.deleteLater()
+        if self._stream_row is not None:
+            # 先摘除父子关系再 deleteLater：deleteLater 要等事件循环空转才生效，
+            # 这期间「思考中…」会继续留在布局里，和错误卡片同时出现
+            self._stream_row.setParent(None)
+            self._stream_row.deleteLater()
+            self._stream_row = None
             self._stream_widget = None
 
 
@@ -624,19 +808,18 @@ class MainWindow(QMainWindow):
             self.title_label.setText(title if len(title) <= 26 else title[:26] + "…")
             self.refresh_conversations(select_id=self.current_id)
 
-    def _on_error(self, message: str) -> None:
+    def _on_error(self, payload: Any) -> None:
         self.area.drop_empty_stream()
-        self.area.add_error(message)
+        self.area.add_system_error(payload)
         self._scroll_bottom()
 
     def _on_done(self) -> None:
         if self._dirty:
             self._flush_render()
-        widget = self.area._stream_widget
-        if widget is not None and not self._buf.strip():
-            widget.deleteLater()
-            self.area._stream_widget = None
+        if not self._buf.strip():
+            self.area.drop_empty_stream()
         self.area._stream_widget = None
+        self.area._stream_row = None
         # 流被中断时 compacted 可能没到，这里兜一下，别让环一直转圈
         self.ctx_ring.set_busy(False)
         self.worker = None

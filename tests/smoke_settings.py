@@ -66,6 +66,23 @@ def main() -> int:
         print("空模型名:", r.status_code, r.json())
         assert r.status_code == 400
 
+        # 4b. 非法 Key（中文 / 空格 / 过短）必须 400，且不得写进 .env
+        #     中文 Key 若放行，会在请求时炸成 'ascii' codec can't encode...
+        before_text = env_file.read_text(encoding="utf-8")
+        for bad in ("我年柱下的神煞有哪些", "sk-abc def123456", "sk-1"):
+            r = httpx.put(
+                f"{base}/api/settings",
+                json={"model": "deepseek-v4-flash", "api_key": bad},
+                timeout=5,
+            )
+            print("非法 Key:", repr(bad[:6]), r.status_code, r.json().get("detail"))
+            assert r.status_code == 400, r.text
+            assert "API Key" in r.json().get("detail", "")
+        assert env_file.read_text(encoding="utf-8") == before_text, "非法 Key 不得落盘"
+
+        # 4c. 非法 Key 不应被当成已配置
+        assert config.api_key_ready() is True, "原有合法 Key 仍应生效"
+
         # 5. 健康检查读到新模型
         h = httpx.get(f"{base}/api/health", timeout=5).json()
         assert h["model"] == "deepseek-v4-flash", h

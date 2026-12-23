@@ -148,4 +148,28 @@ QPushButton#menuDanger {{
     color: #B03A2E; font-size: 13px; text-align: left; padding: 0 10px;
 }}
 QPushButton#menuDanger:hover {{ background: #FBEDEA; }}
+
+/* ---- 消息悬停复制键 ---- */
+QPushButton#copyBtn {{
+    background: transparent; border: none; border-radius: 6px; padding: 0px;
+}}
+QPushButton#copyBtn:hover {{ background: {HOVER}; }}
+QPushButton#copyBtn:pressed {{ background: {SELECTED}; }}
+
+/* ---- 对话流里的系统提示卡片 ---- */
+QFrame#sysErrorCard {{
+    background: #FCF6F4; border: 1px solid #EEDAD3; border-radius: 10px;
+}}
+QLabel#sysErrorTitle {{
+    color: #9C3A2B; font-size: 12px; font-weight: 600; background: transparent;
+}}
+QLabel#sysErrorBody {{
+    color: #3A2A27; font-size: 13px; background: transparent;
+}}
+QLabel#sysErrorAction {{
+    color: #5E4C47; font-size: 12px; background: transparent;
+}}
+QLabel#sysErrorFoot {{
+    color: #A08B85; font-size: 11px; background: transparent;
+}}
 """
